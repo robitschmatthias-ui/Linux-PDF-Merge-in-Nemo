@@ -55,6 +55,44 @@ freier_pdf_name() {
     printf '%s' "$KANDIDAT"
 }
 
+# Liest ein Bild ($1) per Pillow aus und setzt:
+#   BILD_MPO   1 = Handy-JPEG mit Zusatzbild (MPO), sonst 0
+#   BILD_QUER  1 = breiter als hoch (Rohpixel, vor EXIF-Drehung), sonst 0
+#   BILD_FIT   "into", wenn das Bild auf voller A4-Fläche mindestens 200 DPI
+#              erreicht, sonst "shrink"
+# Kann Pillow das Bild nicht lesen, gelten 0 / 0 / "into".
+bild_info() {
+    local INFO
+    INFO=$(python3 - "$1" 2>/dev/null <<'PY'
+import sys
+from PIL import Image
+with Image.open(sys.argv[1]) as im:
+    w, h = im.size
+    mpo = im.format == "MPO"
+# DPI, die das Bild hätte, wenn es A4 (297 x 210 mm) ausfüllt
+dpi = min(max(w, h) / (297 / 25.4), min(w, h) / (210 / 25.4))
+print(int(mpo), int(w > h), "into" if dpi >= 200 else "shrink")
+PY
+)
+    read -r BILD_MPO BILD_QUER BILD_FIT <<< "$INFO"
+    BILD_MPO="${BILD_MPO:-0}"
+    BILD_QUER="${BILD_QUER:-0}"
+    BILD_FIT="${BILD_FIT:-into}"
+}
+
+# img2pdf für ein Bild ($1 -> $2, weitere img2pdf-Optionen ab $3).
+# Vorher bild_info aufrufen. Handy-JPEGs (MPO) tragen eine HDR-Gain-Map oder
+# Tiefenkarte als zweites Bild; img2pdf fügt sie sonst als eigene, dunkle
+# Seite ein. Deshalb bei MPO nur das Hauptbild – mehrseitige TIFFs und
+# GIF-Frames bleiben dagegen mehrere Seiten.
+bild_img2pdf() {
+    local IN="$1" OUT="$2"
+    shift 2
+    local NUR_HAUPTBILD=()
+    [ "$BILD_MPO" = "1" ] && NUR_HAUPTBILD=(--first-frame-only)
+    img2pdf "$IN" "${NUR_HAUPTBILD[@]}" "$@" -o "$OUT" 2>/dev/null
+}
+
 # Bild ($1) für Advanced "Auf A4 anpassen" direkt als A4-Seite ($2) anlegen:
 # - erreicht das Bild auf voller A4-Fläche mindestens 200 DPI, füllt es die Seite
 #   (wird also auch vergrößert)
@@ -62,27 +100,27 @@ freier_pdf_name() {
 #   größer als A4 ist) – kleine Bilder würden sonst grob verpixelt aufgeblasen
 # Hoch-/Querformat der Seite richtet sich nach dem Bild.
 bild_auf_a4() {
-    local IN="$1" OUT="$2" FIT
-    FIT=$(python3 - "$IN" 2>/dev/null <<'PY'
-import sys
-from PIL import Image
-with Image.open(sys.argv[1]) as im:
-    w, h = im.size
-# DPI, die das Bild hätte, wenn es A4 (297 x 210 mm) ausfüllt
-dpi = min(max(w, h) / (297 / 25.4), min(w, h) / (210 / 25.4))
-print("into" if dpi >= 200 else "shrink")
-PY
-)
-    [ -z "$FIT" ] && FIT="into"
-    img2pdf "$IN" --pagesize A4 --auto-orient --fit "$FIT" -o "$OUT" 2>/dev/null
+    bild_info "$1"
+    bild_img2pdf "$1" "$2" --pagesize A4 --auto-orient --fit "$BILD_FIT"
 }
 
-# Bild ($1) für den Merge nach $2: bei A4-Anpassung als A4-Seite, sonst in Bildgröße
+# Bild ($1) als Seite in Bildgröße ($2), aber höchstens A4: Fotos ohne
+# brauchbare DPI-Angabe gelten als 72 DPI – ein Handyfoto würde sonst eine
+# Seite von etwa 1,4 x 1,1 m. Der A4-Rahmen folgt der Ausrichtung des Bildes.
+bild_in_bildgroesse() {
+    local RAHMEN="210mmx297mm"
+    bild_info "$1"
+    [ "$BILD_QUER" = "1" ] && RAHMEN="297mmx210mm"
+    bild_img2pdf "$1" "$2" --imgsize "$RAHMEN" --fit shrink
+}
+
+# Bild ($1) für den Merge nach $2: bei A4-Anpassung als A4-Seite, sonst in
+# Bildgröße (höchstens A4)
 bild_fuer_merge() {
     if [ "$SIZE_OPT" = "a4" ]; then
         bild_auf_a4 "$1" "$2"
     else
-        img2pdf "$1" -o "$2" 2>/dev/null
+        bild_in_bildgroesse "$1" "$2"
     fi
 }
 
@@ -593,7 +631,8 @@ batch_convert() {
             jpg|jpeg|png|gif|tiff|tif|bmp|webp)
                 COUNTER=$((COUNTER+1))
                 TMP_PDF="$TMPDIR/${COUNTER}_$FNAME.pdf"
-                img2pdf "$FILE" -o "$TMP_PDF" 2>/dev/null
+                bild_info "$FILE"
+                bild_img2pdf "$FILE" "$TMP_PDF"
                 if [ -f "$TMP_PDF" ]; then
                     auf_a4_anpassen "$TMP_PDF" "$OUT_PDF"
                     if [ -f "$OUT_PDF" ]; then
@@ -611,7 +650,8 @@ batch_convert() {
                     image/jpeg|image/png|image/gif|image/tiff|image/bmp|image/webp)
                         COUNTER=$((COUNTER+1))
                         TMP_PDF="$TMPDIR/${COUNTER}_$(basename "$FILE").pdf"
-                        img2pdf "$FILE" -o "$TMP_PDF" 2>/dev/null
+                        bild_info "$FILE"
+                        bild_img2pdf "$FILE" "$TMP_PDF"
                         if [ -f "$TMP_PDF" ]; then
                             auf_a4_anpassen "$TMP_PDF" "$OUT_PDF"
                             if [ -f "$OUT_PDF" ]; then
